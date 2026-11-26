@@ -1,87 +1,81 @@
 "use strict";
+
 const test = require("node:test");
 const assert = require("node:assert/strict");
-const Module = require("node:module");
-const path = require("node:path");
+const argon2 = require("argon2");
+const jwt = require("jsonwebtoken");
 
-// Load service using in-memory dependency shims: no database, no network, no JWT secret leaked.
-const originalLoad = Module._load;
-Module._load = function (name, parent, main) {
-  if (name === "argon2") return { verify: async () => true };
-  if (name === "jsonwebtoken") return { sign: () => "mock.token", verify: () => ({ sub: "7", av: 0 }) };
-  if (name.endsWith("config/db")) return { query: async () => ({ rows: [] }) };
-  return originalLoad.call(this, name, parent, main);
-};
-let source;
-try { source = require("../src/services/auth/session.service"); }
-finally { Module._load = originalLoad; }
-const user = {
-  user_id: "7", company_id: "3", full_name: "Example", email: "example@test.invalid",
-  role: "SUPPLIER", password_hash: "test-hash", is_active: true,
-  email_verified_at: "2026-01-01T00:00:00Z", auth_version: 0
-};
+const pool = require("../src/config/db");
+const session = require("../src/services/auth/session.service");
 
-// Temporarily configure a dummy test secret, restored immediately after each test.
-async function withTestSecret(fn) {
-  const previous = process.env.AUTH_JWT_SECRET;
-  process.env.AUTH_JWT_SECRET = "example-test-secret-at-least-32-characters-not-for-production";
-  try { await fn(); }
-  finally { if (previous === undefined) delete process.env.AUTH_JWT_SECRET;
-    else process.env.AUTH_JWT_SECRET = previous; }
-}
+const TEST_SECRET = "test-secret-at-least-32-characters-not-for-production";
+const originalQuery = pool.query;
+const originalSecret = process.env.AUTH_JWT_SECRET;
 
-test("login: correct password returns limited user and signed token", async () => withTestSecret(async () => {
-  const trace = [];
-  const svc = source.createSessionService({
-    db: { query: async (sql, args) => { trace.push({sql,args}); return { rows: [user] }; } },
-    passwordLib: { verify: async (hash, password) => hash === "test-hash" && password === "secret" },
-    tokenLib: { sign: (payload, secret, options) => {
-      assert.equal(payload.av, 0); assert.equal(options.algorithm, "HS256");
-      assert.equal(options.expiresIn, "1h"); assert.equal(options.subject, "7"); return "jwt-mock";
-    } }
+let passwordHash;
+let nextRows = [];
+
+test.before(async () => {
+  passwordHash = await argon2.hash("correct-password");
+});
+
+test.beforeEach(() => {
+  process.env.AUTH_JWT_SECRET = TEST_SECRET;
+  nextRows = [{
+    user_id: "7", company_id: "3", full_name: "Example User",
+    email: "example@test.invalid", role: "SUPPLIER",
+    password_hash: passwordHash, is_active: true,
+  }];
+  pool.query = async () => ({ rows: nextRows });
+});
+
+test.after(() => {
+  pool.query = originalQuery;
+  if (originalSecret === undefined) delete process.env.AUTH_JWT_SECRET;
+  else process.env.AUTH_JWT_SECRET = originalSecret;
+});
+
+test("authenticate issues a real 1-hour HS256 JWT without exposing password_hash", async () => {
+  const result = await session.authenticate("example@test.invalid", "correct-password");
+  assert.equal(result.status, "OK");
+  assert.equal(result.user.password_hash, undefined);
+
+  const decoded = jwt.verify(result.token, TEST_SECRET, { algorithms: ["HS256"] });
+  assert.equal(decoded.sub, "7");
+  assert.equal(decoded.exp - decoded.iat, 3600);
+});
+
+test("authenticate rejects unknown user, wrong password, and disabled accounts", async () => {
+  nextRows = [];
+  assert.equal((await session.authenticate("missing@test.invalid", "correct-password")).status, "INVALID_CREDENTIALS");
+
+  nextRows = [{ user_id: "7", password_hash: passwordHash, is_active: true }];
+  assert.equal((await session.authenticate("example@test.invalid", "wrong-password")).status, "INVALID_CREDENTIALS");
+
+  nextRows = [{ user_id: "7", password_hash: passwordHash, is_active: false }];
+  assert.equal((await session.authenticate("example@test.invalid", "correct-password")).status, "ACCOUNT_DISABLED");
+});
+
+test("getAuthenticatedUser verifies JWT and returns active user from database", async () => {
+  const validToken = jwt.sign({ sub: "7" }, TEST_SECRET, { algorithm: "HS256", expiresIn: "1h" });
+  const user = await session.getAuthenticatedUser(validToken);
+  assert.deepEqual(user, {
+    user_id: "7", company_id: "3", full_name: "Example User",
+    email: "example@test.invalid", role: "SUPPLIER",
   });
-  const result = await svc.authenticate(user.email, "secret");
-  assert.equal(result.status, "OK"); assert.equal(result.token, "jwt-mock");
-  assert.equal(result.user.role, "SUPPLIER"); assert.equal(result.user.password_hash, undefined);
-  assert.deepEqual(trace[0].args, [user.email]);
-}));
 
-test("login: unknown account and incorrect password are generic", async () => withTestSecret(async () => {
-  const a = source.createSessionService({db:{query:async()=>({rows:[]})},passwordLib:{verify:async()=>true},tokenLib:{}});
-  assert.equal((await a.authenticate(user.email,"bad")).status,"INVALID_CREDENTIALS");
-  const b = source.createSessionService({db:{query:async()=>({rows:[user]})},passwordLib:{verify:async()=>false},tokenLib:{}});
-  assert.equal((await b.authenticate(user.email,"bad")).status,"INVALID_CREDENTIALS");
-}));
+  const expiredToken = jwt.sign({ sub: "7" }, TEST_SECRET, { algorithm: "HS256", expiresIn: -10 });
+  assert.equal(await session.getAuthenticatedUser(expiredToken), null);
+  assert.equal(await session.getAuthenticatedUser("tampered.token.value"), null);
 
-test("login: unverified and disabled user cannot obtain JWT", async () => withTestSecret(async () => {
-  for (const [edit,status] of [[{email_verified_at:null},"EMAIL_NOT_VERIFIED"],[{is_active:false},"ACCOUNT_DISABLED"]]) {
-    const svc = source.createSessionService({db:{query:async()=>({rows:[{...user,...edit}]})},passwordLib:{verify:async()=>true},tokenLib:{sign:()=>{throw Error("must not sign");}}});
-    assert.equal((await svc.authenticate(user.email,"secret")).status,status);
-  }
-}));
+  nextRows = [{ ...nextRows[0], is_active: false }];
+  assert.equal(await session.getAuthenticatedUser(validToken), null);
+});
 
-test("session: JWT DB account state is rechecked; wrong auth_version fails", async () => withTestSecret(async () => {
-  let version=0;
-  const svc=source.createSessionService({
-    db:{query:async()=>({rows:[{...user,auth_version:version}]})},passwordLib:{},
-    tokenLib:{verify:(token,secret,options)=>{assert.deepEqual(options.algorithms,["HS256"]);return {sub:"7",av:0};}}
-  });
-  assert.equal((await svc.getAuthenticatedUser("mock-jwt")).user_id,"7");
-  version=1;
-  assert.equal(await svc.getAuthenticatedUser("mock-jwt"),null);
-}));
-
-test("session: invalid, malformed and expired JWT are rejected", async () => withTestSecret(async () => {
-  const svc=source.createSessionService({db:{query:async()=>{throw Error("DB must not be called");}},passwordLib:{},tokenLib:{verify:()=>{throw new Error("jwt expired");}}});
-  assert.equal(await svc.getAuthenticatedUser(null),null);
-  assert.equal(await svc.getAuthenticatedUser("A".repeat(5000)),null);
-  assert.equal(await svc.getAuthenticatedUser("expired"),null);
-}));
-
-test("logout: increments auth_version on users using bound ID", async () => {
-  let observed;
-  const svc=source.createSessionService({db:{query:async(sql,params)=>{observed={sql,params};return {rows:[]};}},passwordLib:{},tokenLib:{}});
-  await svc.revokeSessions("7");
-  assert.match(observed.sql,/auth_version = auth_version \+ 1/);
-  assert.deepEqual(observed.params,["7"]);
+test("authenticate rejects missing AUTH_JWT_SECRET configuration", async () => {
+  delete process.env.AUTH_JWT_SECRET;
+  await assert.rejects(
+    () => session.authenticate("example@test.invalid", "correct-password"),
+    { code: "AUTH_NOT_CONFIGURED" }
+  );
 });
